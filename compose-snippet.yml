@@ -1,0 +1,24 @@
+# Paste into ~/torrent-stack/docker-compose.yml services: block.
+# Follows the stack conventions: restart unless-stopped + autoheal label
+# (healthcheck is baked into the image). Then: docker compose up -d drive-sweep
+#
+# Uptime Kuma: add an HTTP monitor for http://drive-sweep:8790/healthz
+# (same docker network) or http://localhost:8790/healthz from the host.
+
+  drive-sweep:
+    build: /Users/samuelcondon/drive-sweep
+    container_name: drive-sweep
+    restart: unless-stopped
+    environment:
+      - APPRISE_URL=${DRIVE_SWEEP_APPRISE_URL}
+      - POLL_HOURS=6
+    volumes:
+      - /Users/samuelcondon/drive-sweep:/app:ro          # live code + targets.yaml edits
+      - /Users/samuelcondon/drive-sweep/data:/data       # db, cache, reports
+    ports:
+      - "8790:8790"                                      # /healthz + /latest.json
+    labels:
+      - autoheal=true
+
+# And in ~/torrent-stack/.env add (Gmail app password, see README):
+# DRIVE_SWEEP_APPRISE_URL=mailto://samuelcon41:APP_PASSWORD_HERE@gmail.com

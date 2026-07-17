@@ -1,0 +1,23 @@
+# Recert drive sweep targets — parsed by sweep.py's minimal loader.
+# Keep the "key: value" / block-list format; inline {a: b} flow only where already used.
+
+buy_at_per_tb: 21.00        # USD; stretch ceiling below flagged as "close"
+close_per_tb: 23.00
+capacity_tb_min: 14
+capacity_tb_max: 22
+form_factor: "3.5"
+interfaces:
+  - SATA
+  - SAS                     # SAS tagged separately — usable only after HBA purchase
+conditions:
+  - manufacturer_recertified
+  - factory_refurbished
+  - certified_refurbished   # GHD's house program (seller-recert w/ 5yr warranty) — see report note
+preferred_families:
+  - Exos X16
+  - Exos X18
+  - Exos X20
+  - Ultrastar DC HC530
+  - Ultrastar DC HC550
+  - Ultrastar DC HC560
+min_warranty_months: 24
