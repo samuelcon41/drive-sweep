@@ -20,5 +20,6 @@
     labels:
       - autoheal=true
 
-# And in ~/torrent-stack/.env add (Gmail app password, see README):
-# DRIVE_SWEEP_APPRISE_URL=mailto://samuelcon41:APP_PASSWORD_HERE@gmail.com
+# And in ~/torrent-stack/.env add (SMTP2GO relay since 2026-07-19; login user
+# is the SMTP2GO SMTP user, From/To ride in the query params):
+# DRIVE_SWEEP_APPRISE_URL=mailtos://SMTPUSER:PASSWORD@mail.smtp2go.com:587?mode=starttls&from=alerts@courtneynumberone.com&to=samuelcon41@gmail.com
