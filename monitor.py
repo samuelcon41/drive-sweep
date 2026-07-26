@@ -39,7 +39,7 @@ DEDUPE_HOURS = 72
 DROP_PCT = 0.08
 
 STATE = {"last_ok": None, "last_error": None, "runs": 0, "alerts_sent": 0,
-         "latest_hits": []}
+         "latest_hits": [], "last_attempt": None, "source_errors": []}
 
 
 # ---------------------------------------------------------------- alerts
@@ -120,12 +120,26 @@ def send_alert(hits):
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
-            stale = (STATE["last_ok"] is None or
-                     time.time() - STATE["last_ok"] > (POLL_HOURS * 2 + 2) * 3600)
-            code = 503 if stale else 200
-            payload = {"status": "stale" if stale else "ok",
+            # LIVENESS, not data freshness. This endpoint drives the container
+            # healthcheck, and autoheal restarts whatever it calls unhealthy —
+            # so a remote source returning 403 must NOT show up as unhealthy.
+            # Restarting the poller cannot fix someone else's web server, and
+            # doing it every ~12 min got drive-sweep bot-blocked by a second
+            # source (2026-07-19 → 07-26, 803 restarts). Unhealthy here means
+            # only "the poll loop itself is wedged": no attempt completed in
+            # well over one poll interval. Source breakage is reported in the
+            # body (and by the sweep's own error logs), never by the status.
+            wedged = (STATE["last_attempt"] is None or
+                      time.time() - STATE["last_attempt"] > (POLL_HOURS * 2 + 2) * 3600)
+            data_stale = (STATE["last_ok"] is None or
+                          time.time() - STATE["last_ok"] > (POLL_HOURS * 2 + 2) * 3600)
+            code = 503 if wedged else 200
+            payload = {"status": "wedged" if wedged
+                       else ("degraded" if data_stale or STATE["source_errors"] else "ok"),
                        "runs": STATE["runs"], "alerts_sent": STATE["alerts_sent"],
                        "last_ok_epoch": STATE["last_ok"],
+                       "last_attempt_epoch": STATE["last_attempt"],
+                       "source_errors": STATE["source_errors"],
                        "last_error": STATE["last_error"]}
         elif self.path == "/latest.json":
             code, payload = 200, {"hits": STATE["latest_hits"],
@@ -160,7 +174,12 @@ def poll_once():
             log.error("sweep note: %s", n)
         else:
             log.info("sweep note: %s", n)
-    fatal = [n for n in notes if "FAILED" in n or "returned 0" in n]
+    # A blocked or broken source is a DEGRADED poll, not a failed one: the other
+    # sources' records are still worth evaluating and alerting on. Only a sweep
+    # that yielded nothing at all is treated as an error, since that points at
+    # something systemic (config, network, DB) rather than one site's 403.
+    source_errors = [n for n in notes if "FAILED" in n or "returned 0" in n]
+    STATE["source_errors"] = source_errors
 
     con = sqlite3.connect(sweep.DB)
     ensure_tables(con)
@@ -185,8 +204,12 @@ def poll_once():
         con.commit()
         STATE["alerts_sent"] += len(fresh_hits)
     con.close()
-    if fatal:
-        raise RuntimeError("; ".join(fatal))
+    if source_errors:
+        log.error("poll DEGRADED — %d source(s) failed, %d records still kept: %s",
+                  len(source_errors), len(kept), "; ".join(source_errors))
+    if not kept:
+        raise RuntimeError(
+            "sweep produced no records at all: " + "; ".join(source_errors or ["no notes"]))
 
 
 def main():
@@ -194,6 +217,9 @@ def main():
     once = os.environ.get("POLL_ONCE") == "1"
     while True:
         STATE["runs"] += 1
+        # Stamped before the poll and again after, so /healthz can tell "the
+        # loop is running but a source is blocked" from "the loop is wedged".
+        STATE["last_attempt"] = time.time()
         try:
             poll_once()
             STATE["last_ok"] = time.time()
@@ -201,6 +227,7 @@ def main():
         except Exception as e:  # noqa: BLE001 — loop must survive; log loudly
             STATE["last_error"] = repr(e)
             log.exception("poll failed")
+        STATE["last_attempt"] = time.time()
         if once:
             sys.exit(0 if STATE["last_error"] is None else 1)
         sleep_s = POLL_HOURS * 3600 + random.uniform(-1, 1) * JITTER_MIN * 60
