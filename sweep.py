@@ -30,6 +30,13 @@ DB = DATA / "drives.db"
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) drive-sweep/0.1 "
       "(personal price research; samuelcon41@gmail.com)")
+# diskprices.com permanently 403s the identified UA above (burned during the
+# 07-19..26 crash-loop hammering; diagnosed UA-keyed 2026-08-02 — a browser UA
+# passes). Per Sam's explicit call ("just go around the block"), diskprices
+# alone gets a plain browser UA. SPD/GHD keep the honest UA — they accept it,
+# and self-identification stays the default for any source that allows it.
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 DELAY_S = 2.0
 _last_fetch = [0.0]
 
@@ -61,7 +68,7 @@ def load_targets(path):
 
 # ---------------------------------------------------------------- fetch
 
-def fetch(url, fresh=False):
+def fetch(url, fresh=False, ua=None):
     """Fetch with same-day disk cache and 2s spacing between live hits."""
     key = hashlib.sha1(url.encode()).hexdigest()
     cpath = CACHE / f"{key}.json"
@@ -73,7 +80,7 @@ def fetch(url, fresh=False):
     wait = DELAY_S - (time.monotonic() - _last_fetch[0])
     if wait > 0:
         time.sleep(wait)
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    req = urllib.request.Request(url, headers={"User-Agent": ua or UA})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             body = r.read().decode("utf-8", errors="replace")
@@ -295,7 +302,7 @@ def sweep_ghd(cfg, fresh):
 
 def sweep_diskprices(cfg, fresh):
     """New-drive $/TB baseline per capacity. Context only, not a recert source."""
-    body, fetched_at = fetch("https://diskprices.com/?locale=us", fresh)
+    body, fetched_at = fetch("https://diskprices.com/?locale=us", fresh, ua=BROWSER_UA)
     rows = re.findall(r'<tr class="disk[^"]*"[^>]*>(.*?)</tr>', body, re.S)
     attr_rows = re.findall(r'<tr class="disk[^"]*"([^>]*)>(.*?)</tr>', body, re.S)
     baseline = {}
