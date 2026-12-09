@@ -38,6 +38,18 @@ APPRISE_URL = os.environ.get("APPRISE_URL", "").strip()
 DEDUPE_HOURS = 72
 DROP_PCT = 0.08
 
+# --- market trend alert (added 2026-09-27 22:45 PDT, Hardware-chat) ------------
+# Sam's ruling that night: "Keep taking data, leave the target as is, let me know
+# when prices START TO DROP no matter how long it takes." The per-SKU rule above
+# catches one listing twitching; this watches the market FLOOR per capacity class
+# and fires when it moves down in a sustained way, long before $21/TB.
+MARKET_CAPS = (16, 18, 20, 22)      # TB classes Sam would buy for parity (>16 preferred)
+MARKET_WINDOW_DAYS = 28             # baseline = median of the trailing daily floors
+MARKET_DROP_PCT = 0.07              # floor must sit >= 7% under that baseline
+MARKET_CONFIRM_HOURS = 20           # same listing seen at that price >= 20 h earlier (kills 1-day flash sales; backtest 09-21)
+MARKET_DEDUPE_DAYS = 14             # one alert per class per 14 d ...
+MARKET_REARM_PCT = 0.05             # ... unless the floor fell another 5%
+
 STATE = {"last_ok": None, "last_error": None, "runs": 0, "alerts_sent": 0,
          "latest_hits": [], "last_attempt": None, "source_errors": []}
 
@@ -49,6 +61,11 @@ def ensure_tables(con):
         id INTEGER PRIMARY KEY, sku_url TEXT NOT NULL, price REAL,
         reason TEXT, sent_at TEXT NOT NULL)""")
     con.execute("CREATE INDEX IF NOT EXISTS idx_alerts_sku ON alerts(sku_url, sent_at)")
+    # 2026-09-27: observations reached 11M rows; trailing_low() by url was a 17 s
+    # full scan per record. Both indexes were built by hand that night; these
+    # keep them present if the DB is ever recreated.
+    con.execute("CREATE INDEX IF NOT EXISTS idx_obs_url_time ON observations(url, fetched_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_obs_date_cap ON observations(run_date, capacity_tb, in_stock, included)")
 
 
 def already_alerted(con, url, price):
@@ -94,7 +111,92 @@ def evaluate(con, kept, cfg):
     return hits
 
 
-def send_alert(hits):
+def market_floor_hits(con, kept, cfg):
+    """Market-level 'prices are starting to drop' detector.
+
+    For each capacity class: this poll's in-stock floor $/TB vs the median of the
+    trailing MARKET_WINDOW_DAYS daily floors (today excluded). Fires when the floor
+    sits >= MARKET_DROP_PCT under that median AND the same listing was already at
+    that price >= MARKET_CONFIRM_HOURS ago (so a one-poll parse glitch cannot fire
+    it). Returns [(record, reason)]; the record is the floor listing itself so
+    send_alert() formats it like any other hit. Dedupe key = 'market:<cap>TB'.
+    """
+    hits = []
+    now = datetime.now(timezone.utc)
+    today = datetime.now().date().isoformat()
+    start = (datetime.now() - timedelta(days=MARKET_WINDOW_DAYS)).date().isoformat()
+    for cap in MARKET_CAPS:
+        cands = [r for r in kept if r["in_stock"] and r.get("included", True)
+                 and r["capacity_tb"] == cap and r["price_per_tb"]]
+        if not cands:
+            continue
+        best = min(cands, key=lambda r: r["price_per_tb"])
+        daily = sorted(row[0] for row in con.execute(
+            """SELECT MIN(price_per_tb) FROM observations WHERE capacity_tb=? AND in_stock=1
+               AND included=1 AND run_date>=? AND run_date<? GROUP BY run_date""",
+            (cap, start, today)) if row[0])
+        if len(daily) < 10:            # not enough history to call a trend
+            continue
+        med = daily[len(daily) // 2]
+        if best["price_per_tb"] > med * (1 - MARKET_DROP_PCT):
+            continue
+        confirmed = con.execute(
+            """SELECT 1 FROM observations WHERE url=? AND in_stock=1 AND price_per_tb<=?
+               AND fetched_at<=? AND fetched_at>=? LIMIT 1""",
+            (best["url"], best["price_per_tb"] + 0.005,
+             (now - timedelta(hours=MARKET_CONFIRM_HOURS)).isoformat(),
+             (now - timedelta(hours=48)).isoformat())).fetchone()
+        if not confirmed:
+            continue
+        key = f"market:{cap:.0f}TB"
+        prev = con.execute("SELECT price, sent_at FROM alerts WHERE sku_url=? ORDER BY sent_at DESC LIMIT 1",
+                           (key,)).fetchone()
+        if prev and prev[1] > (now - timedelta(days=MARKET_DEDUPE_DAYS)).isoformat() \
+                and best["price_per_tb"] > prev[0] * (1 - MARKET_REARM_PCT):
+            continue
+        low60 = con.execute(
+            """SELECT MIN(price_per_tb) FROM observations WHERE capacity_tb=? AND in_stock=1
+               AND included=1 AND run_date>=?""",
+            (cap, (datetime.now() - timedelta(days=60)).date().isoformat())).fetchone()[0]
+        why = (f"MARKET: {cap:.0f}TB floor ${best['price_per_tb']:.2f}/TB is "
+               f"{(1 - best['price_per_tb'] / med) * 100:.0f}% under the {MARKET_WINDOW_DAYS}-day "
+               f"median floor ${med:.2f}/TB"
+               + (" — new 60-day low" if low60 is not None and best["price_per_tb"] <= low60 + 0.005 else "")
+               + f"; buy target unchanged at ${cfg['buy_at_per_tb']:.2f}/TB")
+        hits.append((dict(best, _market_key=key), why))
+    return hits
+
+
+def write_rollup(con):
+    """Daily-floor rollup (2026-09-28, Hardware-chat): one CSV row per run_date x
+    capacity x source = the cheapest in-stock, in-window listing that day. A few
+    thousand rows for the whole history, rewritten after every poll to
+    /data/daily_floors.csv. The mini pulls it nightly into Claude Drive so the
+    part of the history that matters is under Backblaze even though the raw
+    database lives on Tower's unprotected array."""
+    import csv
+    path = os.path.join(os.environ.get("DRIVE_SWEEP_DATA", "/data"), "daily_floors.csv")
+    tmp = path + ".tmp"
+    q = """SELECT o.run_date, o.capacity_tb, o.source, MIN(o.price) AS price,
+                  MIN(o.price_per_tb) AS price_per_tb,
+                  (SELECT model FROM observations m WHERE m.run_date=o.run_date AND m.capacity_tb=o.capacity_tb
+                     AND m.source=o.source AND m.in_stock=1 AND m.included=1 ORDER BY m.price LIMIT 1) AS model
+           FROM observations o WHERE o.in_stock=1 AND o.included=1 AND o.price>0
+           GROUP BY o.run_date, o.capacity_tb, o.source ORDER BY o.run_date, o.capacity_tb, o.source"""
+    try:
+        with open(tmp, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["run_date", "capacity_tb", "source", "min_price", "min_price_per_tb", "model"])
+            n = 0
+            for row in con.execute(q):
+                w.writerow(row); n += 1
+        os.replace(tmp, path)
+        log.info("rollup: %d daily-floor rows -> %s", n, path)
+    except Exception as e:                      # never let the rollup break the poll
+        log.error("rollup failed: %s", e)
+
+
+def send_alert(hits, title=None):
     body_lines = []
     for r, why in hits:
         body_lines.append(
@@ -102,7 +204,7 @@ def send_alert(hits):
             f"— ${r['price']:.2f} (${r['price_per_tb']:.2f}/TB) "
             f"[{r['condition']}, {r['source']}]\n  {why}\n  {r['url']}")
     body = "\n\n".join(body_lines)
-    title = f"drive-sweep: {len(hits)} target hit(s)"
+    title = title or f"drive-sweep: {len(hits)} target hit(s)"
     if not APPRISE_URL:
         log.warning("DRY-RUN (no APPRISE_URL) — would send:\n%s\n%s", title, body)
         return True
@@ -203,6 +305,22 @@ def poll_once():
             [(r["url"], r["price"], why, now) for r, why in fresh_hits])
         con.commit()
         STATE["alerts_sent"] += len(fresh_hits)
+    # market trend ("prices starting to drop") — separate email, own dedupe key
+    mhits = market_floor_hits(con, kept, cfg)
+    STATE["latest_market"] = [
+        {"capacity_tb": r["capacity_tb"], "price_per_tb": r["price_per_tb"], "price": r["price"],
+         "source": r["source"], "url": r["url"], "reason": why} for r, why in mhits]
+    if mhits:
+        caps = ", ".join(f"{r['capacity_tb']:.0f}TB ${r['price_per_tb']:.2f}/TB" for r, _ in mhits)
+        log.info("MARKET drop detected: %s", caps)
+        if send_alert(mhits, title=f"drive-sweep: PRICES DROPPING — {caps}") and APPRISE_URL:
+            now = datetime.now(timezone.utc).isoformat()
+            con.executemany(
+                "INSERT INTO alerts (sku_url, price, reason, sent_at) VALUES (?,?,?,?)",
+                [(r["_market_key"], r["price_per_tb"], why, now) for r, why in mhits])
+            con.commit()
+            STATE["alerts_sent"] += len(mhits)
+    write_rollup(con)
     con.close()
     if source_errors:
         log.error("poll DEGRADED — %d source(s) failed, %d records still kept: %s",

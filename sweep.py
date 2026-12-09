@@ -21,6 +21,8 @@ from html import unescape
 from pathlib import Path
 
 import os
+KEEP_EXCLUDED_BELOW = 23.0   # $/TB; excluded-on-capacity rows above this are not stored (2026-09-28)
+KEEP_EXCLUDED_MIN_TB = 14.0  # ...and only big ones (the 25 TB SMR decoys), never cheap 4 TB SAS
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("DRIVE_SWEEP_DATA", ROOT / "data"))
@@ -380,12 +382,20 @@ def save_db(records, run_date):
         exclude_reason TEXT)""")
     con.execute("""CREATE INDEX IF NOT EXISTS idx_obs_model_date
                    ON observations(model, run_date)""")
+    # 2026-09-28 (Sam's go, Hardware-chat): stop storing the out-of-window catalog.
+    # 92% of 11.2M rows were listings excluded on capacity that could never alert
+    # and made every history query a full scan. Excluded rows are kept only when
+    # cheap enough to matter in the report (<= KEEP_EXCLUDED_BELOW $/TB, mirrors
+    # close_per_tb in targets.yaml), e.g. the 25 TB SMR decoys.
     rows = [(run_date, r["fetched_at"], r["source"], r["url"], r["title"],
              r["model"], r["family"], r["capacity_tb"], r["interface"],
              r["condition"], r["warranty_months"], r["price"], r["price_per_tb"],
              int(bool(r["in_stock"])), r["cmr"], int(r["preferred"]),
              int(r.get("included", True)), r.get("exclude_reason"))
-            for r in records]
+            for r in records
+            if r.get("included", True)
+            or (r.get("price_per_tb") and r["price_per_tb"] <= KEEP_EXCLUDED_BELOW
+                and (r.get("capacity_tb") or 0) >= KEEP_EXCLUDED_MIN_TB)]
     con.executemany("""INSERT INTO observations
         (run_date, fetched_at, source, url, title, model, family, capacity_tb,
          interface, condition, warranty_months, price, price_per_tb, in_stock,

@@ -3,3 +3,6 @@ data/
 __pycache__/
 *.pyc
 *.log
+
+# hand-made backup copies (git history is the backup), 2026-12-09
+*.bak-*

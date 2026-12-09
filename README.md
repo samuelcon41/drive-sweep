@@ -1,3 +1,13 @@
+> **MOVED TO TOWER — 2026-09-28 14:47 PDT (Hardware-chat, Sam's go 14:27).** The
+> live monitor runs on Tower at `/mnt/disk1/drive-sweep/` (compose + `.env` there,
+> code in `app/`, SQLite in `data/drives.db` on the Tank array disk, health at
+> `http://192.168.68.68:8790/healthz`). This directory is the SOURCE copy: edit
+> here, `scp sweep.py monitor.py root@192.168.68.68:/mnt/disk1/drive-sweep/app/`,
+> then `docker compose restart` there. `data.pre-move-20260928/` is the 6.8 GB
+> rollback copy of the database as it left the mini — delete after 2026-10-05.
+> Nightly `~/bin/drive-sweep-rollup-pull` copies Tower's `daily_floors.csv` into
+> Claude Drive (`Projects/drive-sweep/`) so the floor history stays under Backblaze.
+
 # drive-sweep — recert enterprise drive price sweep (Phase 1)
 
 Per handoff spec 2026-07-02 (parent: unraid-server-build-plan.md, Phase 2 drive acquisition).
